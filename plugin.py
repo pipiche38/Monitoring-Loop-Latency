@@ -48,7 +48,7 @@
                label="Heartbeat update interval (s)"
                width="80px"
                required="true"
-               default="5"/>
+               default="1"/>
         <param field="Mode6"
                label="Debug"
                width="100px">
