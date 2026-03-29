@@ -1,56 +1,59 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# Domoticz Plugin: Zigbee Async Loop Monitor
+# Domoticz Plugin: Async Loop Latency Monitor
 #
-# Monitors the asyncio event loop latency of the Zigbee for Domoticz plugin
-# from the outside, without being part of it.
+# Spins up its own thread + asyncio event loop and measures how much extra
+# time each asyncio.sleep() takes beyond its nominal duration.
+# Because all Domoticz plugins share the same Python process and GIL,
+# any plugin that blocks the GIL (heavy computation, synchronous I/O, etc.)
+# will appear as increased latency here.
 #
-# The Zigbee plugin writes latency samples to a shared JSON file.
-# This plugin reads that file periodically and exposes:
-#   - A "Loop Latency" text/alert device
-#   - A "Loop Blocked" counter device (number of threshold breaches)
-#   - A "Loop Status" alert device (OK / WARNING / ERROR)
+# Virtual devices created:
+#   Unit 1 – "Last Latency"   Custom sensor, value in ms
+#   Unit 2 – "Max Latency"    Custom sensor, peak value since last reset (ms)
+#   Unit 3 – "Loop Status"    Alert  (Green=OK / Orange=Slow / Red=Blocked)
+#   Unit 4 – "Breach Count"   Counter, cumulative threshold-breach events
 #
 # SPDX-License-Identifier: GPL-3.0 license
 #
 # Place this file in:
-#   domoticz/plugins/ZigbeeLoopMonitor/plugin.py
+#   <domoticz>/plugins/AsyncLoopMonitor/plugin.py
 #
 """
-<plugin key="ZigbeeLoopMonitor"
-        name="Zigbee Async Loop Monitor"
+<plugin key="AsyncLoopMonitor"
+        name="Async Loop Latency Monitor"
         author="pipiche38"
         version="1.0.0"
-        externallink="https://github.com/zigbeefordomoticz/Domoticz-Zigbee"
+        externallink="https://github.com/pipiche38/Monitoring-Loop-Latency"
         wikilink=""
-        description="Monitors the asyncio event-loop latency of the Zigbee for Domoticz plugin.">
+        description="Monitors asyncio event-loop latency to detect GIL contention across Domoticz plugins.">
     <params>
         <param field="Mode1"
-               label="Status file path"
-               width="400px"
-               required="true"
-               default="/tmp/zigbee_loop_monitor.json"/>
-        <param field="Mode2"
-               label="Poll interval (seconds)"
+               label="Measure interval (s)"
                width="80px"
                required="true"
-               default="5"/>
-        <param field="Mode3"
+               default="1.0"/>
+        <param field="Mode2"
                label="Warning threshold (s)"
+               width="80px"
+               required="true"
+               default="0.5"/>
+        <param field="Mode3"
+               label="Error threshold (s)"
                width="80px"
                required="true"
                default="3.5"/>
         <param field="Mode4"
-               label="Error threshold (s)"
+               label="Heartbeat update interval (s)"
                width="80px"
                required="true"
-               default="5.0"/>
+               default="5"/>
         <param field="Mode6"
                label="Debug"
                width="100px">
             <options>
-                <option label="True" value="Debug"/>
+                <option label="True"  value="Debug"/>
                 <option label="False" value="Normal" default="true"/>
             </options>
         </param>
@@ -58,230 +61,296 @@
 </plugin>
 """
 
-import json
-import os
-import time
+import asyncio
 import threading
+import time
+from collections import deque
 
-import Domoticz  # type: ignore  (available only inside Domoticz runtime)
+import Domoticz  # type: ignore  (injected by Domoticz runtime)
 
+# Domoticz injects these as module-level builtins.
+Parameters: dict
+Devices: dict
 
 # ---------------------------------------------------------------------------
-# Unit numbers for virtual devices created by this plugin
+# Device unit numbers
 # ---------------------------------------------------------------------------
-UNIT_LATENCY   = 1   # Custom sensor – last measured latency in ms
-UNIT_BLOCKED   = 2   # Counter – cumulative threshold-breach count
-UNIT_STATUS    = 3   # Alert   – OK / WARNING / ERROR
+UNIT_LAST_LATENCY = 1
+UNIT_MAX_LATENCY  = 2
+UNIT_STATUS       = 3
+UNIT_BREACH_COUNT = 4
 
 
 class BasePlugin:
     """
-    Domoticz plugin class for monitoring Zigbee async-loop latency.
+    Standalone asyncio loop latency monitor for Domoticz.
 
-    Life-cycle
-    ----------
-    onStart  → create virtual devices, start background reader thread
-    onStop   → signal thread to stop, join it
-    onHeartbeat → (fallback) read status file if thread is not used
+    Architecture
+    ------------
+    onStart
+        └─► starts a daemon Thread running _thread_main()
+                └─► creates a fresh asyncio event loop
+                        └─► runs _monitor_coroutine() forever
+
+    _monitor_coroutine()
+        Every <interval> seconds:
+          1. Record time before asyncio.sleep(interval)
+          2. Record time after
+          3. extra_delay = actual_elapsed - interval
+          4. Push sample into a thread-safe deque
+
+    onHeartbeat  (Domoticz main thread)
+        └─► drains the deque, updates virtual devices
+
+    onStop
+        └─► signals the loop to stop, joins the thread
     """
 
     def __init__(self):
-        self._status_file: str = "/tmp/zigbee_loop_monitor.json"
-        self._poll_interval: float = 5.0
-        self._warn_threshold: float = 3.5
-        self._err_threshold: float  = 5.0
-        self._debug: bool = False
+        self._interval:        float = 1.0
+        self._warn_threshold:  float = 0.5
+        self._err_threshold:   float = 3.5
+        self._hb_interval:     int   = 5
+        self._debug:           bool  = False
 
-        self._stop_event = threading.Event()
-        self._reader_thread: threading.Thread | None = None
+        # Shared state between the monitor thread and the Domoticz main thread.
+        # deque is thread-safe for append / popleft.
+        self._samples: deque = deque(maxlen=600)   # up to 10 min at 1 s interval
 
-        # State kept between polls
-        self._last_mtime: float = 0.0
-        self._breach_count: int = 0
+        self._breach_count: int   = 0
+        self._max_latency:  float = 0.0
+
+        self._stop_event:     threading.Event        = threading.Event()
+        self._monitor_thread: threading.Thread | None = None
+        self._loop:           asyncio.AbstractEventLoop | None = None
 
     # ------------------------------------------------------------------
-    # Domoticz callbacks
+    # Domoticz callbacks (called from the Domoticz main thread)
     # ------------------------------------------------------------------
 
     def onStart(self):
-        Domoticz.Log("Zigbee Loop Monitor plugin starting.")
+        Domoticz.Log("Async Loop Monitor: starting.")
 
-        # Parse parameters
-        self._status_file    = Parameters["Mode1"].strip()
-        self._poll_interval  = float(Parameters["Mode2"] or 5)
-        self._warn_threshold = float(Parameters["Mode3"] or 3.5)
-        self._err_threshold  = float(Parameters["Mode4"] or 5.0)
+        self._interval       = float(Parameters["Mode1"] or 1.0)
+        self._warn_threshold = float(Parameters["Mode2"] or 0.5)
+        self._err_threshold  = float(Parameters["Mode3"] or 3.5)
+        self._hb_interval    = max(1, int(float(Parameters["Mode4"] or 5)))
         self._debug          = (Parameters["Mode6"] == "Debug")
 
         if self._debug:
             Domoticz.Debugging(1)
-            Domoticz.Debug(f"Status file : {self._status_file}")
-            Domoticz.Debug(f"Poll interval: {self._poll_interval}s")
-            Domoticz.Debug(f"Warn threshold: {self._warn_threshold}s")
-            Domoticz.Debug(f"Error threshold: {self._err_threshold}s")
+            Domoticz.Debug(f"Measure interval  : {self._interval}s")
+            Domoticz.Debug(f"Warn threshold    : {self._warn_threshold}s")
+            Domoticz.Debug(f"Error threshold   : {self._err_threshold}s")
+            Domoticz.Debug(f"Heartbeat interval: {self._hb_interval}s")
 
-        # Create virtual devices (idempotent)
-        _create_devices()
+        self._create_devices()
 
-        # Heartbeat cadence governs how often onHeartbeat fires.
-        # We set it to match the poll interval (min 1 s in Domoticz).
-        Domoticz.Heartbeat(max(1, int(self._poll_interval)))
+        # Tell Domoticz how often to fire onHeartbeat.
+        Domoticz.Heartbeat(self._hb_interval)
 
-        Domoticz.Log("Zigbee Loop Monitor plugin started.")
+        # Start the background monitor thread.
+        self._stop_event.clear()
+        self._monitor_thread = threading.Thread(
+            target=self._thread_main,
+            name="AsyncLoopMonitor",
+            daemon=True,
+        )
+        self._monitor_thread.start()
+
+        Domoticz.Log("Async Loop Monitor: monitor thread started.")
 
     def onStop(self):
-        Domoticz.Log("Zigbee Loop Monitor plugin stopping.")
+        Domoticz.Log("Async Loop Monitor: stopping.")
         self._stop_event.set()
-        if self._reader_thread and self._reader_thread.is_alive():
-            self._reader_thread.join(timeout=10)
-        Domoticz.Log("Zigbee Loop Monitor plugin stopped.")
+
+        # Ask the asyncio loop to stop from the outside.
+        if self._loop and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+
+        if self._monitor_thread and self._monitor_thread.is_alive():
+            self._monitor_thread.join(timeout=10)
+
+        Domoticz.Log("Async Loop Monitor: stopped.")
 
     def onHeartbeat(self):
-        """Called by Domoticz at every Heartbeat interval."""
-        self._poll_status_file()
+        """
+        Drain the sample deque and update Domoticz virtual devices.
+        Called from the Domoticz main thread at every heartbeat.
+        """
+        if not self._samples:
+            Domoticz.Debug("No new samples since last heartbeat.")
+            return
+
+        # Drain all samples accumulated since last heartbeat.
+        samples = []
+        while self._samples:
+            samples.append(self._samples.popleft())
+
+        last_delay_s = samples[-1]
+        last_ms      = round(last_delay_s * 1000, 1)
+
+        # Update peak latency.
+        peak = max(samples)
+        if peak > self._max_latency:
+            self._max_latency = peak
+
+        peak_ms = round(self._max_latency * 1000, 1)
+
+        # Count new breaches in this batch.
+        new_breaches = sum(1 for s in samples if s >= self._warn_threshold)
+        self._breach_count += new_breaches
+
+        # Determine alert level from the worst sample in this batch.
+        worst = max(samples)
+        if worst >= self._err_threshold:
+            level = 4   # red
+            text  = f"BLOCKED {round(worst*1000,1)} ms"
+        elif worst >= self._warn_threshold:
+            level = 2   # orange
+            text  = f"Slow {round(worst*1000,1)} ms"
+        else:
+            level = 1   # green
+            text  = f"OK {last_ms} ms"
+
+        # Push updates to Domoticz devices.
+        if UNIT_LAST_LATENCY in Devices:
+            Devices[UNIT_LAST_LATENCY].Update(nValue=0, sValue=f"{last_ms:.1f}")
+
+        if UNIT_MAX_LATENCY in Devices:
+            Devices[UNIT_MAX_LATENCY].Update(nValue=0, sValue=f"{peak_ms:.1f}")
+
+        if UNIT_STATUS in Devices:
+            Devices[UNIT_STATUS].Update(nValue=level, sValue=text)
+
+        if UNIT_BREACH_COUNT in Devices:
+            Devices[UNIT_BREACH_COUNT].Update(
+                nValue=self._breach_count,
+                sValue=str(self._breach_count),
+            )
+
+        Domoticz.Debug(
+            f"Heartbeat: last={last_ms}ms peak={peak_ms}ms "
+            f"breaches={self._breach_count} samples={len(samples)}"
+        )
 
     def onDeviceRemoved(self, unit):
-        Domoticz.Log(f"Device removed: unit {unit}")
+        Domoticz.Log(f"Async Loop Monitor: device removed unit={unit}")
 
     # ------------------------------------------------------------------
-    # Internal helpers
+    # Background thread
     # ------------------------------------------------------------------
 
-    def _poll_status_file(self):
-        """Read the shared JSON status file and update Domoticz devices."""
-        if not os.path.isfile(self._status_file):
-            Domoticz.Debug(f"Status file not found: {self._status_file}")
-            _update_status_device(UNIT_STATUS, 4, "No data – Zigbee plugin not running?")
-            return
+    def _thread_main(self):
+        """
+        Entry point for the monitor thread.
+        Creates a fresh asyncio event loop (exactly as the Zigbee plugin does),
+        runs the monitor coroutine, then cleans up.
+        """
+        Domoticz.Log("Async Loop Monitor: event loop thread starting.")
+
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
 
         try:
-            mtime = os.path.getmtime(self._status_file)
-        except OSError:
-            return
+            self._loop.run_until_complete(self._monitor_coroutine())
+        except Exception as e:
+            Domoticz.Error(f"Async Loop Monitor: loop error: {e}")
+        finally:
+            if not self._loop.is_closed():
+                self._loop.close()
+            Domoticz.Log("Async Loop Monitor: event loop thread stopped.")
 
-        # Only re-parse if the file changed (avoid redundant updates)
-        if mtime == self._last_mtime:
-            Domoticz.Debug("Status file unchanged, skipping.")
-            return
-        self._last_mtime = mtime
-
-        try:
-            with open(self._status_file, "r") as fh:
-                data = json.load(fh)
-        except (OSError, json.JSONDecodeError) as exc:
-            Domoticz.Error(f"Cannot read status file: {exc}")
-            return
-
-        self._process_sample(data)
-
-    def _process_sample(self, data: dict):
+    async def _monitor_coroutine(self):
         """
-        Process a latency sample dict and push updates to Domoticz.
+        Measures asyncio event-loop latency forever.
 
-        Expected JSON schema written by the Zigbee plugin monitor:
-        {
-            "timestamp":     1712345678.0,   # float, time.time()
-            "delay_s":       0.012,          # float, measured extra delay in seconds
-            "interval_s":    1.0,            # float, nominal sleep interval
-            "hardware_id":   3,              # int,   Domoticz hardware ID of the Zigbee plugin
-            "breaches":      7               # int,   cumulative breach count (optional)
-        }
+        Technique: schedule asyncio.sleep(interval), measure the wall-clock
+        time actually elapsed. The surplus is time the GIL was held by another
+        thread (or the loop was blocked by synchronous work).
         """
-        delay_s: float = float(data.get("delay_s", 0.0))
-        delay_ms: float = round(delay_s * 1000, 1)
-        ts: float = float(data.get("timestamp", time.time()))
-        hw_id: int = int(data.get("hardware_id", 0))
-        remote_breaches: int = int(data.get("breaches", 0))
+        Domoticz.Log(
+            f"Async Loop Monitor: coroutine running "
+            f"(interval={self._interval}s, "
+            f"warn={self._warn_threshold}s, "
+            f"error={self._err_threshold}s)"
+        )
 
-        age_s = time.time() - ts
-        if age_s > 60:
-            Domoticz.Log(f"Status file is {age_s:.0f}s old – Zigbee plugin may be stalled.")
-            _update_status_device(UNIT_STATUS, 4, f"Stale data ({age_s:.0f}s old)")
-            return
+        while not self._stop_event.is_set():
+            t_before = time.monotonic()
 
-        # --- Latency custom sensor (value in ms) ---
-        _update_custom_sensor(UNIT_LATENCY, delay_ms, "ms")
+            try:
+                await asyncio.sleep(self._interval)
+            except asyncio.CancelledError:
+                break
 
-        # --- Cumulative breach counter ---
-        if remote_breaches > self._breach_count:
-            self._breach_count = remote_breaches
-        _update_counter(UNIT_BLOCKED, self._breach_count)
+            extra_delay = time.monotonic() - t_before - self._interval
 
-        # --- Alert device ---
-        if delay_s >= self._err_threshold:
-            level = 4   # Domoticz alert: red
-            text  = f"BLOCKED {delay_ms:.1f} ms (hw={hw_id})"
-        elif delay_s >= self._warn_threshold:
-            level = 2   # Domoticz alert: orange
-            text  = f"Slow {delay_ms:.1f} ms (hw={hw_id})"
-        else:
-            level = 1   # Domoticz alert: green
-            text  = f"OK {delay_ms:.1f} ms (hw={hw_id})"
+            # Push to the shared deque (thread-safe).
+            self._samples.append(extra_delay)
 
-        _update_status_device(UNIT_STATUS, level, text)
+            # Log immediately for severe cases; heartbeat handles the devices.
+            if extra_delay >= self._err_threshold:
+                Domoticz.Error(
+                    f"Async Loop Monitor: GIL blocked for {extra_delay:.3f}s"
+                )
+            elif extra_delay >= self._warn_threshold:
+                Domoticz.Log(
+                    f"Async Loop Monitor: GIL slow for {extra_delay:.3f}s"
+                )
+            else:
+                Domoticz.Debug(f"Async Loop Monitor: latency {extra_delay*1000:.1f}ms")
 
-        Domoticz.Debug(f"Loop latency: {delay_ms:.1f} ms | breaches: {self._breach_count} | age: {age_s:.1f}s")
+        Domoticz.Log("Async Loop Monitor: coroutine exiting.")
 
+    # ------------------------------------------------------------------
+    # Device helpers
+    # ------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Module-level Domoticz helpers
-# ---------------------------------------------------------------------------
+    def _create_devices(self):
+        """Create virtual devices if they do not already exist."""
+        if UNIT_LAST_LATENCY not in Devices:
+            Domoticz.Device(
+                Name="Last Latency",
+                Unit=UNIT_LAST_LATENCY,
+                TypeName="Custom",
+                Options={"Custom": "1;ms"},
+                Used=1,
+            ).Create()
+            Domoticz.Log("Created device: Last Latency")
 
-def _create_devices():
-    """Create the three virtual devices if they do not already exist."""
-    if UNIT_LATENCY not in Devices:
-        Domoticz.Device(
-            Name="Loop Latency",
-            Unit=UNIT_LATENCY,
-            TypeName="Custom",
-            Options={"Custom": "1;ms"},
-            Used=1,
-        ).Create()
-        Domoticz.Log("Created device: Loop Latency")
+        if UNIT_MAX_LATENCY not in Devices:
+            Domoticz.Device(
+                Name="Max Latency",
+                Unit=UNIT_MAX_LATENCY,
+                TypeName="Custom",
+                Options={"Custom": "1;ms"},
+                Used=1,
+            ).Create()
+            Domoticz.Log("Created device: Max Latency")
 
-    if UNIT_BLOCKED not in Devices:
-        Domoticz.Device(
-            Name="Loop Blocked Count",
-            Unit=UNIT_BLOCKED,
-            Type=113,   # Counter Incremental
-            Subtype=0,
-            Used=1,
-        ).Create()
-        Domoticz.Log("Created device: Loop Blocked Count")
+        if UNIT_STATUS not in Devices:
+            Domoticz.Device(
+                Name="Loop Status",
+                Unit=UNIT_STATUS,
+                TypeName="Alert",
+                Used=1,
+            ).Create()
+            Domoticz.Log("Created device: Loop Status")
 
-    if UNIT_STATUS not in Devices:
-        Domoticz.Device(
-            Name="Loop Status",
-            Unit=UNIT_STATUS,
-            TypeName="Alert",
-            Used=1,
-        ).Create()
-        Domoticz.Log("Created device: Loop Status")
-
-
-def _update_custom_sensor(unit: int, value: float, suffix: str = ""):
-    if unit in Devices:
-        svalue = f"{value:.1f}"
-        Devices[unit].Update(nValue=0, sValue=svalue)
-
-
-def _update_counter(unit: int, count: int):
-    if unit in Devices:
-        Devices[unit].Update(nValue=count, sValue=str(count))
-
-
-def _update_status_device(unit: int, level: int, text: str):
-    """
-    Update an Alert device.
-
-    level:  1=green, 2=yellow, 3=orange, 4=red, 5=grey
-    """
-    if unit in Devices:
-        Devices[unit].Update(nValue=level, sValue=text)
+        if UNIT_BREACH_COUNT not in Devices:
+            Domoticz.Device(
+                Name="Breach Count",
+                Unit=UNIT_BREACH_COUNT,
+                Type=113,   # Counter Incremental
+                Subtype=0,
+                Used=1,
+            ).Create()
+            Domoticz.Log("Created device: Breach Count")
 
 
 # ---------------------------------------------------------------------------
-# Domoticz plugin entry points (module-level)
+# Domoticz module-level entry points
 # ---------------------------------------------------------------------------
 
 _plugin = BasePlugin()
@@ -290,14 +359,11 @@ _plugin = BasePlugin()
 def onStart():
     _plugin.onStart()
 
-
 def onStop():
     _plugin.onStop()
 
-
 def onHeartbeat():
     _plugin.onHeartbeat()
-
 
 def onDeviceRemoved(unit):
     _plugin.onDeviceRemoved(unit)
