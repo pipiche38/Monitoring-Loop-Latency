@@ -154,7 +154,7 @@ class BasePlugin:
         self._monitor_thread = threading.Thread(
             target=self._thread_main,
             name="AsyncLoopMonitor",
-            daemon=True,
+            daemon=False,
         )
         self._monitor_thread.start()
 
