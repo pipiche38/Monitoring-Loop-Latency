@@ -112,6 +112,7 @@ class BasePlugin:
         self._err_threshold:   float = 3.5
         self._hb_interval:     int   = 5
         self._debug:           bool  = False
+        self._loop_ready = threading.Event()
 
         # Shared state between the monitor thread and the Domoticz main thread.
         # deque is thread-safe for append / popleft.
@@ -163,6 +164,7 @@ class BasePlugin:
     def onStop(self):
         Domoticz.Log("Async Loop Monitor: stopping.")
         self._stop_event.set()
+        self._loop_ready.wait(timeout=5)          # wait until _loop is assigned
 
         # Ask the asyncio loop to stop from the outside.
         if self._loop and self._loop.is_running():
@@ -248,9 +250,11 @@ class BasePlugin:
         runs the monitor coroutine, then cleans up.
         """
         Domoticz.Log("Async Loop Monitor: event loop thread starting.")
-
+                
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+
+        self._loop_ready.set()                    # signal that _loop is assigned
 
         try:
             self._loop.run_until_complete(self._monitor_coroutine())
